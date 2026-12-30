@@ -50,6 +50,8 @@ import FigmaAPI
 
 // Create a client
 let figma = FigmaClient(accessToken: "your-figma-token", timeout: nil)
+// or, with an OAuth 2 access token:
+// let figma = FigmaClient(credential: .oauthToken("your-oauth-token"), timeout: nil)
 
 // Wrap with rate limiting and retry
 let rateLimiter = SharedRateLimiter()
