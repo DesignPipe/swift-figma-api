@@ -24,15 +24,34 @@ public class BaseClient: Client, @unchecked Sendable {
     private let baseURL: URL
     private let session: URLSession
     private let redirectGuard: RedirectGuardDelegate
+    private let credentialHeaders: [String: String]
 
+    /// Credential headers in `config.httpAdditionalHeaders` go to the host of `baseURL` only.
+    ///
+    /// `URLSession` adds session headers to each request after the redirect delegate.
+    /// Thus the client removes the credential headers from the session and sets them on each request.
     public init(baseURL: URL, config: URLSessionConfiguration) {
         self.baseURL = baseURL
         redirectGuard = RedirectGuardDelegate()
-        session = URLSession(configuration: config, delegate: redirectGuard, delegateQueue: nil)
+
+        // swiftlint:disable:next force_cast
+        let sessionConfig = config.copy() as! URLSessionConfiguration
+        var credentialHeaders: [String: String] = [:]
+        for (key, value) in config.httpAdditionalHeaders ?? [:] {
+            guard let name = key as? String, let value = value as? String,
+                  RedirectGuardDelegate.isSensitive(name) else { continue }
+            credentialHeaders[name] = value
+            sessionConfig.httpAdditionalHeaders?[key] = nil
+        }
+        self.credentialHeaders = credentialHeaders
+        session = URLSession(configuration: sessionConfig, delegate: redirectGuard, delegateQueue: nil)
     }
 
     public func request<T: Endpoint>(_ endpoint: T) async throws -> T.Content {
-        let request = try endpoint.makeRequest(baseURL: baseURL)
+        var request = try endpoint.makeRequest(baseURL: baseURL)
+        for (name, value) in credentialHeaders where request.value(forHTTPHeaderField: name) == nil {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         let (data, response) = try await session.data(for: request)
 
         // Check for HTTP errors (especially 429 rate limit)
@@ -74,10 +93,15 @@ public class BaseClient: Client, @unchecked Sendable {
 /// Strips sensitive authentication headers when a redirect changes the target host
 /// or downgrades from HTTPS to HTTP.
 /// Prevents token leakage if an API response redirects to an external domain.
+/// Sets the headers again on other redirects, because `URLSession` removes `Authorization` on each redirect.
 ///
 /// Fail-closed: if either host is nil, headers are stripped (safe default).
 final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let sensitiveHeaders = ["X-Figma-Token", "Authorization"]
+
+    static func isSensitive(_ header: String) -> Bool {
+        sensitiveHeaders.contains { $0.caseInsensitiveCompare(header) == .orderedSame }
+    }
 
     func urlSession(
         _: URLSession,
@@ -100,6 +124,11 @@ final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked 
         if originalHost == nil || redirectHost == nil || hostChanged || schemeDowngraded {
             for header in Self.sensitiveHeaders {
                 redirectRequest.setValue(nil, forHTTPHeaderField: header)
+            }
+        } else {
+            for header in Self.sensitiveHeaders {
+                guard let value = task.originalRequest?.value(forHTTPHeaderField: header) else { continue }
+                redirectRequest.setValue(value, forHTTPHeaderField: header)
             }
         }
 
